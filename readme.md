@@ -11,6 +11,7 @@ features:
 - sendmsg with data and default values
 - recvmsg returning data
 - recvmsg_detailed returning data and its stream, PPID and end-of-message flag
+- recvmsg_full returning one whole message, cancel safe, up to set_max_message_size (16 MiB by default)
 - subscribe - receive association, peer address and peer shutdown events on a channel. Events are processed while something reads from the socket.
 - peer_addrs, local_addrs - the addresses of a multihomed association
 - status - association state, negotiated stream counts and primary path
@@ -23,3 +24,4 @@ features:
    - Write of complete message must be obviusly done in single write. It is ok to use write_all.
    - Read with large enough buffer will always read one complete message.
    - Read with smaller buffer than message will return portion of message, next read will return next portion.
+   - AsyncRead has one reader at a time, because it needs `&mut`. To read through `&self` or an `Arc` use recvmsg.

@@ -21,6 +21,8 @@ pub struct SctpSocket {
     notification_pending: std::sync::Mutex<Vec<u8>>,
     // set when the last data read ended without MSG_EOR, i.e. mid-message
     data_partial: AtomicBool,
+    // how many reads have returned data, to notice a read by another method
+    data_reads: AtomicU64,
     // notifications lost because the channel was full
     notifications_dropped: AtomicU64,
     // How the association ended: 0 while it hasn't, otherwise ASSOC_END_EOF or the
@@ -695,12 +697,19 @@ impl SctpSocket {
             events: Events::default(),
             notification_pending: Default::default(),
             data_partial: AtomicBool::new(false),
+            data_reads: AtomicU64::new(0),
             notifications_dropped: AtomicU64::new(0),
             assoc_end: AtomicI32::new(0),
         }
     }
     fn with_domain(domain: libc::c_int) -> Result<Self> {
-        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, libc::IPPROTO_SCTP) };
+        let fd = unsafe {
+            libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                libc::IPPROTO_SCTP,
+            )
+        };
         if fd == -1 {
             return Err(Error::last_os_error());
         }
@@ -1035,10 +1044,11 @@ impl SctpSocket {
 
     pub fn accept(&self) -> Result<SctpSocket> {
         let r = unsafe {
-            libc::accept(
+            libc::accept4(
                 self.fd.as_raw_fd(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
             )
         };
         if r < 0 {
@@ -1091,7 +1101,15 @@ impl SctpSocket {
         cbuf.attach(&mut msghdr);
         unsafe { write_sndinfo_cmsg(&mut msghdr, info) };
         // no MSG_DONTWAIT: blocking sockets block, and SctpSocketTokio sets O_NONBLOCK
-        let r = unsafe { libc::sendmsg(self.fd, &mut msghdr as *mut libc::msghdr, 0) };
+        // MSG_NOSIGNAL: a send on a closed socket is reported by EPIPE alone, whatever
+        // the program does with SIGPIPE
+        let r = unsafe {
+            libc::sendmsg(
+                self.fd,
+                &mut msghdr as *mut libc::msghdr,
+                libc::MSG_NOSIGNAL,
+            )
+        };
         if r < 0 {
             let err = Error::last_os_error();
             // this took the error from the kernel, so reads can't get it from there
@@ -1251,12 +1269,18 @@ impl SctpSocket {
         if len > 0 {
             self.data_partial
                 .store(msg_flags & libc::MSG_EOR == 0, Ordering::Relaxed);
+            self.data_reads.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// True if the last data read ended mid-message.
     pub(crate) fn in_partial_message(&self) -> bool {
         self.data_partial.load(Ordering::Relaxed)
+    }
+
+    /// How many reads have returned data so far.
+    pub(crate) fn data_reads(&self) -> u64 {
+        self.data_reads.load(Ordering::Relaxed)
     }
 
     // The first result stays, so all callers see the same one.

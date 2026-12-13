@@ -2,6 +2,8 @@ use std::io::Result;
 use std::{
     io::{Error, Read, Write},
     pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+    sync::Mutex,
     task::{Context, Poll},
 };
 
@@ -9,9 +11,47 @@ use crate::*;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use tokio::io::{unix::AsyncFd, AsyncRead, AsyncWrite, Interest, ReadBuf};
 
+/// The default for [`SctpSocketTokio::set_max_message_size`]: 16 MiB, the largest
+/// message a Diameter header can describe.
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 1 << 24;
+
+// What recvmsg_full has read of the current message, which survives a cancelled call.
+#[derive(Debug, Default)]
+struct FullMessage {
+    buf: Vec<u8>,
+    // the socket's data_reads after the last read here
+    reads: u64,
+    // the current message was over the limit, so its remainder is thrown away
+    discarding: bool,
+}
+
+/// Async SCTP socket.
+///
+/// `AsyncRead` needs exclusive access, so it has one reader at a time. There is no
+/// impl for `&SctpSocketTokio`: tokio keeps one waker per socket for poll-based
+/// reads, so a second reader could leave the first asleep with data waiting.
+///
+/// ```compile_fail,E0277
+/// fn needs_read<R: tokio::io::AsyncRead>() {}
+/// needs_read::<&sctp::SctpSocketTokio>();
+/// ```
+///
+/// ```
+/// fn needs_read<R: tokio::io::AsyncRead>() {}
+/// needs_read::<sctp::SctpSocketTokio>();
+/// needs_read::<&mut sctp::SctpSocketTokio>();
+/// ```
+///
+/// To read through `&self` or an `Arc`, use [`recvmsg`](Self::recvmsg),
+/// [`recvmsg_detailed`](Self::recvmsg_detailed) or
+/// [`recvmsg_full`](Self::recvmsg_full). Concurrent callers of those don't lose
+/// wakeups, but they can split a message between them when the buffer is smaller
+/// than the message.
 #[derive(Debug)]
 pub struct SctpSocketTokio {
     pub(crate) afd: AsyncFd<SctpSocket>,
+    full: Mutex<FullMessage>,
+    max_message_size: AtomicUsize,
 }
 
 impl AsRawFd for SctpSocketTokio {
@@ -27,16 +67,6 @@ impl AsFd for SctpSocketTokio {
 }
 
 impl AsyncRead for SctpSocketTokio {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf,
-    ) -> Poll<Result<()>> {
-        self.poll_read_priv(cx, buf)
-    }
-}
-
-impl AsyncRead for &SctpSocketTokio {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -72,17 +102,19 @@ impl AsyncWrite for SctpSocketTokio {
 }
 
 impl SctpSocketTokio {
+    fn from_socket(sock: SctpSocket, max_message_size: usize) -> Result<Self> {
+        sock.set_noblock()?;
+        Ok(Self {
+            afd: AsyncFd::new(sock)?,
+            full: Mutex::default(),
+            max_message_size: AtomicUsize::new(max_message_size),
+        })
+    }
     pub fn new() -> Result<Self> {
-        let fdx = SctpSocket::new()?;
-        fdx.set_noblock()?;
-        let afd = AsyncFd::new(fdx)?;
-        Ok(Self { afd })
+        Self::from_socket(SctpSocket::new()?, DEFAULT_MAX_MESSAGE_SIZE)
     }
     pub fn new6() -> Result<Self> {
-        let fdx = SctpSocket::new6()?;
-        fdx.set_noblock()?;
-        let afd = AsyncFd::new(fdx)?;
-        Ok(Self { afd })
+        Self::from_socket(SctpSocket::new6()?, DEFAULT_MAX_MESSAGE_SIZE)
     }
 
     pub fn bind(&self, address: std::net::SocketAddr) -> Result<()> {
@@ -179,6 +211,8 @@ impl SctpSocketTokio {
         self.sendmsg(data, &info).await
     }
 
+    /// Receives user data. Takes `&self`, so it needs no split; see
+    /// [`SctpSocketTokio`] for what concurrent readers can see.
     pub async fn recvmsg(&self, data: &mut [u8]) -> Result<usize> {
         loop {
             let mut guard = self.afd.readable().await?;
@@ -192,32 +226,57 @@ impl SctpSocketTokio {
             break res;
         }
     }
+    /// Sets the largest message `recvmsg_full` accepts, by default
+    /// [`DEFAULT_MAX_MESSAGE_SIZE`]. An accepted socket gets the listener's value.
+    pub fn set_max_message_size(&self, size: usize) {
+        self.max_message_size.store(size, Ordering::Relaxed);
+    }
+
     /// Receives one complete SCTP message into `msg`, reading until MSG_EOR.
-    /// Returns the message length, or 0 when the peer has shut down.
+    /// Returns the message length, or 0 when the peer has shut down. Whatever `msg`
+    /// held is replaced, and reusing one `Vec` avoids allocations.
     ///
-    /// Cancel safe when the same `msg` is passed again: if the future is
-    /// dropped mid-message, the bytes read so far stay in `msg` and the next
-    /// call appends the rest. Otherwise `msg` is cleared first. This also
-    /// applies after another receive method stopped mid-message.
+    /// Cancel safe: the socket keeps a partial message, so after the future is
+    /// dropped the next call continues it, with any `Vec`.
+    ///
+    /// A message over [`SctpSocketTokio::set_max_message_size`] fails with
+    /// `InvalidData`, and the socket holds no more than that limit of it. The next
+    /// call throws away the rest and returns the following message.
+    ///
+    /// If another receive method reads part of a message, this returns only what is
+    /// left of it after that read. Use one reader at a time.
     pub async fn recvmsg_full(&self, msg: &mut Vec<u8>) -> Result<usize> {
         const MIN_READ: usize = 4096;
-        if !self.afd.get_ref().in_partial_message() {
-            msg.clear();
-        }
+        msg.clear();
         loop {
             let mut guard = self.afd.readable().await?;
-            // grow msg only after the await, so a cancelled call leaves no padding in it
-            let start = msg.len();
-            if msg.capacity() - start < MIN_READ {
-                msg.reserve(MIN_READ.max(start));
+            let sock = self.afd.get_ref();
+            // never held across an await, and only covers a non-blocking read
+            let mut full = self.full.lock().unwrap_or_else(|e| e.into_inner());
+            if !sock.in_partial_message() || full.reads != sock.data_reads() {
+                full.buf.clear();
+                full.discarding = false;
             }
-            msg.resize(msg.capacity(), 0);
-            let res = self.afd.get_ref().recvmsg_eor(&mut msg[start..]);
-            match res {
+            let limit = self.max_message_size.load(Ordering::Relaxed);
+            let start = full.buf.len();
+            if start > limit {
+                // the limit was lowered during this message
+                return Self::over_limit(&mut full, limit, false);
+            }
+            // one byte over the limit tells that the message doesn't fit
+            let room = limit.saturating_add(1) - start;
+            let want = room.min(MIN_READ.max(start));
+            if full.buf.capacity() - start < want {
+                full.buf.reserve_exact(want);
+            }
+            full.buf.resize(start + want, 0);
+            match sock.recvmsg_eor(&mut full.buf[start..]) {
                 Ok((n, eor)) => {
-                    msg.truncate(start + n);
+                    full.buf.truncate(start + n);
+                    full.reads = sock.data_reads();
                     if n == 0 {
                         if start == 0 {
+                            full.discarding = false;
                             return Ok(0);
                         }
                         return Err(Error::new(
@@ -225,20 +284,35 @@ impl SctpSocketTokio {
                             "connection closed mid-message",
                         ));
                     }
-                    if eor {
+                    if full.discarding {
+                        full.buf.clear();
+                        full.discarding = !eor;
+                    } else if full.buf.len() > limit {
+                        return Self::over_limit(&mut full, limit, eor);
+                    } else if eor {
+                        std::mem::swap(&mut full.buf, msg);
+                        full.buf.clear();
                         return Ok(msg.len());
                     }
                 }
                 Err(e) => {
-                    msg.truncate(start);
-                    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                        guard.clear_ready();
-                        continue;
+                    full.buf.truncate(start);
+                    if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                        return Err(e);
                     }
-                    return Err(e);
+                    guard.clear_ready();
                 }
             }
         }
+    }
+
+    fn over_limit(full: &mut FullMessage, limit: usize, eor: bool) -> Result<usize> {
+        full.buf.clear();
+        full.discarding = !eor;
+        Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("message larger than the limit of {limit} bytes"),
+        ))
     }
     /// Receives user data and reports its stream, PPID and so on. See
     /// [`SctpSocket::recvmsg_detailed`].
@@ -259,9 +333,8 @@ impl SctpSocketTokio {
             let ret = self.afd.get_ref().accept();
             match ret {
                 Ok(new) => {
-                    new.set_noblock()?;
-                    let afd = AsyncFd::new(new)?;
-                    return Ok(SctpSocketTokio { afd });
+                    let limit = self.max_message_size.load(Ordering::Relaxed);
+                    return Self::from_socket(new, limit);
                 }
                 Err(e) => match e.raw_os_error() {
                     Some(libc::EWOULDBLOCK) => {

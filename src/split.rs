@@ -7,6 +7,21 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::*;
 
+/// The read half from [`split`].
+///
+/// `AsyncRead` needs exclusive access, so it has one reader at a time, as on
+/// [`SctpSocketTokio`].
+///
+/// ```compile_fail,E0277
+/// fn needs_read<R: tokio::io::AsyncRead>() {}
+/// needs_read::<&sctp::ReadHalfSctp>();
+/// ```
+///
+/// ```
+/// fn needs_read<R: tokio::io::AsyncRead>() {}
+/// needs_read::<sctp::ReadHalfSctp>();
+/// needs_read::<&mut sctp::ReadHalfSctp>();
+/// ```
 pub struct ReadHalfSctp {
     inner: Arc<SctpSocketTokio>,
 }
@@ -47,15 +62,6 @@ impl WriteHalfSctp {
 }
 
 impl AsyncRead for ReadHalfSctp {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf,
-    ) -> Poll<Result<()>> {
-        self.inner.poll_read_priv(cx, buf)
-    }
-}
-impl AsyncRead for &ReadHalfSctp {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
